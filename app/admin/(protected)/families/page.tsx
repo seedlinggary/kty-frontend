@@ -97,6 +97,12 @@ export default async function FamiliesPage({
             household.
           </p>
         </div>
+        <a
+          href="/admin/families/master-export"
+          className="rounded-md border border-line bg-white px-4 py-2 text-sm font-semibold text-ink hover:bg-pale"
+        >
+          Export Master CSV
+        </a>
       </div>
 
       {recommendations.length > 0 && (
