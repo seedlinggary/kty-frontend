@@ -13,6 +13,18 @@ export function formatAdminDate(date: Date): string {
   return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }).format(date);
 }
 
+/** "3 months ago" / "yesterday" style relative label - for flagging how long something's been stale, not for anything precise. */
+export function formatMonthsAgo(date: Date): string {
+  const days = Math.floor((Date.now() - date.getTime()) / (1000 * 60 * 60 * 24));
+  if (days <= 0) return "today";
+  if (days === 1) return "yesterday";
+  if (days < 30) return `${days} days ago`;
+  const months = Math.round(days / 30);
+  if (months < 12) return `${months} month${months === 1 ? "" : "s"} ago`;
+  const years = Math.round(months / 12);
+  return `${years} year${years === 1 ? "" : "s"} ago`;
+}
+
 export function formatAdminDateTime(date: Date): string {
   // Unlike formatAdminDate, time-of-day here is real and meaningful, so
   // it's shown in the shul's own timezone rather than wherever the server

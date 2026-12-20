@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { prisma } from "@/lib/prisma";
 import { Prisma } from "@/lib/generated/prisma/client";
+import { recordAuditLog } from "@/lib/audit-log";
 import {
   fetchKevaList,
   fetchKevaDetail,
@@ -32,9 +33,14 @@ export type ImportNedarimMembersResult =
       imported: number;
       skipped: number;
       paymentsImported: number;
+      relinked: number;
+      duplicatesRemoved: number;
       processed: number;
       total: number;
       done: boolean;
+      // Echoed back so the caller can pass it into the next batch's call
+      // instead of re-fetching - see importNedarimMembersAction.
+      kevaList: KevaListEntry[];
     }
   | { ok: false; error: string };
 
@@ -175,7 +181,74 @@ async function syncMembershipHistory(
   return imported;
 }
 
-async function importOne(keva: KevaListEntry): Promise<{ created: boolean; paymentsImported: number }> {
+/**
+ * A standing order that was charged before its Membership existed here (set
+ * up directly in NedarimPlus between two imports, or missing the MEM-
+ * reference some other way) lands as an ExternalTransaction instead, keyed
+ * by the same KevaId - confirmed in production for 6 real members whose
+ * standing orders predated a re-import by weeks. Now that importOne has just
+ * created/synced the real Membership and its Transaction history for this
+ * KevaId, any ExternalTransaction sharing that KevaId is a stray: this
+ * re-links the Membership to whatever family staff had already combined
+ * those strays into (only when every stray that has a family agrees on the
+ * same one - an ambiguous split is left for staff to resolve by hand rather
+ * than guessed at), then removes only the strays actually confirmed
+ * duplicated by a Transaction NedarimPlus's own TransactionId matches -
+ * never a blanket delete-by-KevaId.
+ */
+async function reconcileExternalTransactions(membershipId: string, kevaId: string): Promise<{ relinked: boolean; duplicatesRemoved: number }> {
+  if (!kevaId) return { relinked: false, duplicatesRemoved: 0 };
+
+  const strays = await prisma.externalTransaction.findMany({ where: { kevaId } });
+  if (strays.length === 0) return { relinked: false, duplicatesRemoved: 0 };
+
+  const membership = await prisma.membership.findUnique({ where: { id: membershipId }, select: { familyId: true } });
+  let relinked = false;
+  if (membership && !membership.familyId) {
+    const familyIds = [...new Set(strays.map((s) => s.familyId).filter((id): id is string => id != null))];
+    if (familyIds.length === 1) {
+      await prisma.membership.update({ where: { id: membershipId }, data: { familyId: familyIds[0] } });
+      await recordAuditLog({
+        action: "linked_membership_after_import",
+        recordType: "membership",
+        recordId: membershipId,
+        changes: { familyId: { before: null, after: familyIds[0] } },
+      });
+      relinked = true;
+    }
+  }
+
+  const ownTransactionIds = new Set(
+    (
+      await prisma.transaction.findMany({
+        where: { membershipId, nedarimTransactionId: { not: null } },
+        select: { nedarimTransactionId: true },
+      })
+    ).map((t) => t.nedarimTransactionId)
+  );
+  const duplicates = strays.filter((s) => s.nedarimTransactionId && ownTransactionIds.has(s.nedarimTransactionId));
+
+  for (const dup of duplicates) {
+    await recordAuditLog({
+      action: "removed_duplicate_transaction",
+      recordType: "externalTransaction",
+      recordId: dup.id,
+      changes: {
+        reason: {
+          before: null,
+          after: `Duplicate of a payment now recorded on Membership kevaId=${kevaId} (amount ${dup.amountAgorot} agorot, received ${dup.receivedAt.toISOString()})`,
+        },
+      },
+    });
+  }
+  if (duplicates.length > 0) {
+    await prisma.externalTransaction.deleteMany({ where: { id: { in: duplicates.map((d) => d.id) } } });
+  }
+
+  return { relinked, duplicatesRemoved: duplicates.length };
+}
+
+async function importOne(keva: KevaListEntry): Promise<{ created: boolean; paymentsImported: number; relinked: boolean; duplicatesRemoved: number }> {
   let membership = await prisma.membership.findUnique({ where: { kevaId: keva.KevaId } });
   let created = false;
 
@@ -232,7 +305,8 @@ async function importOne(keva: KevaListEntry): Promise<{ created: boolean; payme
   }
 
   const paymentsImported = await syncMembershipHistory(membership.id, keva.KevaId, membership.monthlyAgorot);
-  return { created, paymentsImported };
+  const { relinked, duplicatesRemoved } = await reconcileExternalTransactions(membership.id, keva.KevaId);
+  return { created, paymentsImported, relinked, duplicatesRemoved };
 }
 
 /**
@@ -252,13 +326,30 @@ async function importOne(keva: KevaListEntry): Promise<{ created: boolean; payme
  * far more standing orders than fit in one serverless function's time
  * budget (confirmed: a full run was being cut off after a few dozen, a few
  * minutes in, well before reaching the end of the list).
+ *
+ * Also reconciles every Membership it touches against ExternalTransaction
+ * (see reconcileExternalTransactions) - so a standing order that was charged
+ * before its Membership existed here, and landed as an "other transaction"
+ * in the meantime, gets relinked to its family and de-duplicated
+ * automatically on the next import, not just the moment it's first created.
+ *
+ * GetKevaJson (the list fetch below) is rate-limited by NedarimPlus to 20
+ * calls/hour, covering every standing order in one shot - calling it fresh
+ * on every batch would exhaust that limit partway through a single big
+ * import (confirmed: ~30 batches needed at BATCH_SIZE=5 once there are 100+
+ * standing orders, well past 20). The caller is expected to pass back the
+ * `kevaList` this returns on every call after the first, so the whole
+ * multi-batch run only ever fetches the list once.
  */
-export async function importNedarimMembersAction(offset: number = 0): Promise<ImportNedarimMembersResult> {
+export async function importNedarimMembersAction(
+  offset: number = 0,
+  cachedKevaList?: KevaListEntry[]
+): Promise<ImportNedarimMembersResult> {
   if (!isNedarimReportingConfigured()) {
     return { ok: false, error: "NedarimPlus reporting isn't configured (missing NEDARIM_APIPASSWORD)." };
   }
 
-  const kevaList = await fetchKevaList();
+  const kevaList = cachedKevaList ?? (await fetchKevaList());
   if (!kevaList) {
     return { ok: false, error: "Couldn't reach NedarimPlus's reporting API just now - try again shortly." };
   }
@@ -268,17 +359,34 @@ export async function importNedarimMembersAction(offset: number = 0): Promise<Im
   let imported = 0;
   let skipped = 0;
   let paymentsImported = 0;
+  let relinked = 0;
+  let duplicatesRemoved = 0;
 
   for (const keva of batch) {
     const result = await importOne(keva);
     if (result.created) imported++;
     else skipped++;
     paymentsImported += result.paymentsImported;
+    if (result.relinked) relinked++;
+    duplicatesRemoved += result.duplicatesRemoved;
   }
 
   const total = kevaList.filter((k) => k.KevaId).length;
   const processed = Math.min(offset + batch.length, total);
 
   revalidatePath("/admin/memberships");
-  return { ok: true, imported, skipped, paymentsImported, processed, total, done: processed >= total };
+  revalidatePath("/admin/other-transactions");
+  revalidatePath("/admin/families");
+  return {
+    ok: true,
+    imported,
+    skipped,
+    paymentsImported,
+    relinked,
+    duplicatesRemoved,
+    processed,
+    total,
+    done: processed >= total,
+    kevaList,
+  };
 }

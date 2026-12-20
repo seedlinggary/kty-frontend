@@ -35,6 +35,8 @@ const ACTION_LABELS: Record<string, string> = {
   flag_for_follow_up: "Flagged for follow-up",
   import_failure_email: "Imported from a NedarimPlus failure email",
   soft_delete: "Removed (kept, hidden)",
+  linked_membership_after_import: "Linked to family after re-importing from NedarimPlus",
+  removed_duplicate_transaction: "Removed as a duplicate of a now-linked membership payment",
 };
 
 /** A "nedarim_*" action made (or tried to make) a real change on NedarimPlus's live side - never just our own records. */

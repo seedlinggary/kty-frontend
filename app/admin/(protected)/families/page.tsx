@@ -3,9 +3,11 @@ import Link from "next/link";
 import { prisma } from "@/lib/prisma";
 import { MergeForm } from "@/components/admin/family-merge-ui";
 import { findMergeRecommendations } from "@/lib/merge-recommendations";
+import { getLapsedFamilies } from "@/lib/lapsed-memberships";
 import { SortHeader } from "@/components/admin/sort-header";
 import { buildSortHref, nextSortDir, type SortDir } from "@/lib/sort-params";
-import { formatAdminDate } from "@/lib/admin-dates";
+import { formatAdminDate, formatMonthsAgo } from "@/lib/admin-dates";
+import { formatAgorotAsILS } from "@/lib/money";
 
 export const metadata: Metadata = { title: "Families" };
 
@@ -23,6 +25,7 @@ export default async function FamiliesPage({
   const dir: SortDir = sp.dir === "asc" ? "asc" : "desc";
 
   const recommendations = await findMergeRecommendations();
+  const lapsedFamilies = await getLapsedFamilies();
 
   const fetched = await prisma.family.findMany({
     where: q
@@ -157,6 +160,77 @@ export default async function FamiliesPage({
                 </MergeForm>
               </div>
             ))}
+          </div>
+        </div>
+      )}
+
+      {lapsedFamilies.length > 0 && (
+        <div className="mt-6">
+          <h2 className="font-serif text-lg font-semibold text-ink">
+            Lapsed Members <span className="text-sm font-normal text-ink/50">({lapsedFamilies.length})</span>
+          </h2>
+          <p className="mt-1 max-w-2xl text-sm text-ink/60">
+            Used to pay membership and stopped - cancelled or past due, with at least one real
+            payment on record. Sorted by whoever stopped most recently.
+          </p>
+          <div className="mt-3 overflow-x-auto rounded-xl border border-line bg-white">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-pale text-xs font-semibold uppercase tracking-wide text-ink/60">
+                <tr>
+                  <th className="px-4 py-3">Name</th>
+                  <th className="px-4 py-3">Contact</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Monthly Amount</th>
+                  <th className="px-4 py-3">Last Paid</th>
+                  <th className="px-4 py-3" />
+                </tr>
+              </thead>
+              <tbody>
+                {lapsedFamilies.map((g) => (
+                  <tr key={g.key} className="border-t border-line align-top">
+                    <td className="px-4 py-3 font-medium text-ink">{g.displayName}</td>
+                    <td className="px-4 py-3 text-ink/70">
+                      {g.phone && <p>{g.phone}</p>}
+                      {g.email && <p className="text-xs text-ink/50">{g.email}</p>}
+                    </td>
+                    <td className="px-4 py-3">
+                      {g.members.map((m) => (
+                        <p key={m.membershipId}>
+                          {m.status === "PAST_DUE" ? (
+                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-800">Past Due</span>
+                          ) : (
+                            <span className="rounded-full bg-ink/10 px-2 py-0.5 text-xs font-semibold text-ink/60">Cancelled</span>
+                          )}
+                          {g.members.length > 1 && <span className="ml-2 text-xs text-ink/50">{m.fullName}</span>}
+                        </p>
+                      ))}
+                    </td>
+                    <td className="px-4 py-3 text-ink/70">
+                      {g.members.map((m) => (
+                        <p key={m.membershipId}>
+                          {formatAgorotAsILS(m.monthlyAgorot)} ({m.tier === "FULL" ? "Full" : "Associate"})
+                        </p>
+                      ))}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap text-ink/70">
+                      {formatAdminDate(g.lastPaymentAt)}
+                      <span className="ml-1 text-xs text-ink/50">({formatMonthsAgo(g.lastPaymentAt)})</span>
+                    </td>
+                    <td className="px-4 py-3">
+                      {g.familyId ? (
+                        <Link href={`/admin/families/${g.familyId}`} className="text-xs font-medium text-ink hover:underline">
+                          View
+                        </Link>
+                      ) : (
+                        <Link href={`/admin/memberships/${g.members[0].membershipId}`} className="text-xs font-medium text-ink hover:underline">
+                          View
+                        </Link>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         </div>
       )}
